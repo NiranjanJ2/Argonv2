@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-11-10
+
+- Reconnect Discord after temporary network or DNS failures instead of leaving
+  the bot offline until the whole service restarts.
+
 ## 2026-11-02
 
 - Refined Today with a monochrome design and a quieter dot pattern.

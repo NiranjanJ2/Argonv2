@@ -64,41 +64,98 @@ class DiscordChannel:
         # Seeded from config so the very first message has somewhere to go.
         self._channel_id: int | None = int(cfg.channel_id) if cfg.channel_id.isdigit() else None
         self._client = None
+        self._delay = self.BACKOFF_MIN_S
         self.ready = False
         self.error: str | None = None
+
+    #: Reconnect waits double from MIN to MAX, and drop back to MIN once a
+    #: connection actually comes up.
+    BACKOFF_MIN_S = 2.0
+    BACKOFF_MAX_S = 120.0
+
+    def _up(self) -> None:
+        self.ready, self.error, self._delay = True, None, self.BACKOFF_MIN_S
+
+    def _down(self, reason: str) -> None:
+        self.ready, self.error = False, reason
 
     def start(self) -> None:
         import discord
 
-        intents = discord.Intents.default()
-        intents.message_content = True
-        client = discord.Client(intents=intents)
-        self._client = client
+        def make_client():
+            intents = discord.Intents.default()
+            intents.message_content = True
+            client = discord.Client(intents=intents)
 
-        @client.event
-        async def on_ready():  # noqa: ANN001
-            # Say so out loud. A channel that connects silently is
-            # indistinguishable from one that failed silently, and "is Discord
-            # actually up" should never need a packet capture to answer.
-            self.ready = True
-            log.info("discord connected as %s", client.user)
+            @client.event
+            async def on_ready():  # noqa: ANN001
+                # Say so out loud. A channel that connects silently is
+                # indistinguishable from one that failed silently, and "is
+                # Discord actually up" should never need a packet capture.
+                self._up()
+                log.info("discord connected as %s", client.user)
 
-        @client.event
-        async def on_message(message):  # noqa: ANN001
-            await self.handle(message)
+            @client.event
+            async def on_resumed():  # noqa: ANN001
+                self._up()
+                log.info("discord resumed")
+
+            @client.event
+            async def on_disconnect():  # noqa: ANN001
+                # discord.py retries the gateway itself from here; this only
+                # keeps ready/error honest while it does.
+                if self.ready:
+                    log.warning("discord disconnected")
+                self._down("gateway disconnected; reconnecting")
+
+            @client.event
+            async def on_message(message):  # noqa: ANN001
+                await self.handle(message)
+
+            return client
 
         def run() -> None:
             self._loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._loop)
-            try:
-                self._loop.run_until_complete(client.start(self.cfg.token))
-            except Exception as e:  # noqa: BLE001
-                # A bad token raises in this thread and would otherwise vanish,
-                # leaving a gateway that looks healthy and answers nothing.
-                self.error = f"{type(e).__name__}: {e}"
-                log.error("discord failed: %s", self.error)
+            # A wrong token or a refused intent will not fix itself; retrying
+            # those just hammers the API with requests it has already rejected.
+            fatal = (discord.LoginFailure, discord.PrivilegedIntentsRequired)
+            self._loop.run_until_complete(self._supervise(make_client, fatal=fatal))
 
         threading.Thread(target=run, daemon=True, name="discord").start()
+
+    async def _supervise(self, make_client, sleep=asyncio.sleep, fatal: tuple = ()) -> None:
+        """Keep one client alive, replacing it whenever ``start`` gives up.
+
+        discord.py reconnects a gateway that was once up, but ``start`` logs in
+        over HTTP first and a DNS failure there raises straight out — at boot,
+        before the network is, that used to end the thread for good.  A failed
+        client is closed (it still owns an aiohttp session) and never reused.
+        """
+        self._delay = self.BACKOFF_MIN_S
+        while True:
+            client = self._client = make_client()
+            try:
+                await client.start(self.cfg.token)
+                self._down("discord client stopped; reconnecting")
+            except fatal as e:
+                self._down(f"{type(e).__name__}: {e}")
+                log.error("discord failed permanently: %s", self.error)
+                return
+            except Exception as e:  # noqa: BLE001
+                self._down(f"{type(e).__name__}: {e}")
+            finally:
+                # Unset first so send() says "not connected" instead of
+                # talking to a closed session.
+                self._client = None
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001
+                    log.exception("discord client close failed")
+            delay = self._delay
+            self._delay = min(delay * 2, self.BACKOFF_MAX_S)
+            log.error("discord down (%s); retrying in %.0fs", self.error, delay)
+            await sleep(delay)
 
     async def handle(self, message) -> None:  # noqa: ANN001
         if message.author == self._client.user:
@@ -145,13 +202,12 @@ class DiscordChannel:
         Returning before the send resolves is how nine messages were recorded
         as sent while every one of them failed.
         """
-        if not (self._loop and self._client):
+        client = self._client   # read once: the supervisor swaps it from its own thread
+        if not (self._loop and client):
             raise RuntimeError("discord is not connected")
         channel_id = channel_id or self._channel_id
         if not channel_id:
             raise RuntimeError("no discord channel known yet; set discord.channel_id")
-
-        client = self._client
 
         async def deliver() -> None:
             # get_channel only knows guild channels and cached private ones, so
@@ -259,6 +315,124 @@ def _selftest() -> None:
         worker.join(timeout=2)
         assert not worker.is_alive()
         loop.close()
+
+    # Supervisor: a startup DNS failure is retried with bounded backoff, every
+    # dead client is closed, and ready/error track what is actually true.
+    class Stop(BaseException):   # not an Exception, so the supervisor cannot swallow it
+        pass
+
+    class Bad(Exception):
+        pass
+
+    def supervise(scripts, sleeps_allowed=99, fatal=()):
+        """Each script is what one client's start() does; returns the evidence."""
+        sup = DiscordChannel(DiscordConfig(token="tok", allow_from=["1"], channel_id="500"), noop)
+        clients, sleeps, states = [], [], []
+
+        class Client:
+            def __init__(self, script):
+                self.script, self.closed, self.user = script, 0, "bot"
+            async def start(self, token):
+                assert token == "tok"
+                assert sup._client is self, "the live client is the one send() uses"
+                assert all(c.closed for c in clients[:-1]), "old client leaked"
+                return await self.script(sup)
+            async def close(self):
+                self.closed += 1
+
+        def make():
+            clients.append(Client(scripts[len(clients)]))
+            return clients[-1]
+
+        async def sleep(seconds):
+            states.append((sup.ready, sup.error))
+            assert sup._client is None, "no closed client left for send() to use"
+            sleeps.append(seconds)
+            if len(sleeps) >= sleeps_allowed:
+                raise Stop
+
+        try:
+            asyncio.run(sup._supervise(make, sleep, fatal))
+        except Stop:
+            pass
+        return sup, clients, sleeps, states
+
+    async def dns(sup):
+        raise OSError("Temporary failure in name resolution")
+
+    async def up_then_drop(sup):
+        sup._up()                                   # on_ready
+        assert sup.ready and sup.error is None, "a reconnect clears the old error"
+        sup._down("gateway disconnected; reconnecting")   # on_disconnect
+        assert not sup.ready and "disconnected" in sup.error
+        sup._up()                                   # on_resumed
+        assert sup.ready and sup.error is None
+        raise ConnectionResetError("gone")
+
+    async def bad_token(sup):
+        raise Bad("Improper token has been passed.")
+
+    async def clean_exit(sup):
+        sup._up()
+
+    # Three DNS failures, then up, then a drop, then DNS again.
+    sup, clients, sleeps, states = supervise([dns, dns, dns, up_then_drop, dns, dns], sleeps_allowed=6)
+    assert sleeps == [2, 4, 8, 2, 4, 8], sleeps        # doubles, resets after a real connection
+    assert len(clients) == 6 and all(c.closed == 1 for c in clients), "one close per client"
+    assert all(not ready for ready, _ in states), "never ready while waiting to retry"
+    assert "name resolution" in states[0][1] and "ConnectionResetError" in states[3][1], states
+    assert sup._client is None and not sup.ready
+
+    # Backoff is capped and never zero, so a permanent outage cannot spin.
+    _, clients, sleeps, _ = supervise([dns] * 12, sleeps_allowed=12)
+    assert sleeps[-3:] == [DiscordChannel.BACKOFF_MAX_S] * 3 and min(sleeps) >= 2, sleeps
+    assert sleeps == sorted(sleeps) and len(clients) == 12
+
+    # A start() that returns without raising still waits before the next one.
+    sup, clients, sleeps, states = supervise([clean_exit, dns], sleeps_allowed=2)
+    assert sleeps == [2, 4] and states[0] == (False, "discord client stopped; reconnecting"), (sleeps, states)
+
+    # A bad token is final: reported, closed, not retried.
+    sup, clients, sleeps, _ = supervise([dns, bad_token, dns], fatal=(Bad,))
+    assert len(clients) == 2 and sleeps == [2] and clients[1].closed == 1
+    assert sup.error == "Bad: Improper token has been passed." and not sup.ready
+
+    # Routing and authorisation are untouched by a reconnect: same allow-list,
+    # reply pinned to the incoming channel, DM target survives.
+    routed = []
+
+    async def reconnect_then_message(sup):
+        sup._up()
+        got = []
+        sup.send = lambda text, channel_id=None: got.append((text, channel_id))
+        sup.on_message = lambda text, reply: reply("pong")
+        await sup.handle(msg(2, 800))               # stranger
+        await sup.handle(msg(1, 900, guild=42))     # allowed, guild
+        assert got == [("pong", 900)] and sup._channel_id == 500, (got, sup._channel_id)
+        routed.append(True)
+        raise Stop
+
+    _, clients, sleeps, _ = supervise([dns, reconnect_then_message])
+    assert len(clients) == 2 and sleeps == [2] and clients[1].closed == 1, "second client ran, and was closed"
+    assert routed == [True], "the post-reconnect routing assertions actually ran"
+
+    # While down, send fails loudly and immediately rather than using a dead client.
+    sup, *_ = supervise([dns], sleeps_allowed=1)
+    sup._loop = object()
+    try:
+        sup.send("hello")
+        raise AssertionError("should have raised")
+    except RuntimeError as e:
+        assert "not connected" in str(e)
+
+    # The real discord.py types are wired the way the supervisor expects.
+    try:
+        import discord
+    except ImportError:
+        discord = None
+    if discord:
+        assert issubclass(discord.LoginFailure, Exception) and issubclass(discord.PrivilegedIntentsRequired, Exception)
+        assert asyncio.iscoroutinefunction(discord.Client.close)
 
     print("channels selftest ok")
 
